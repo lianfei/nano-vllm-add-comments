@@ -51,7 +51,7 @@ class Qwen3Attention(nn.Module):
         )
         self.rotary_emb = get_rope(
             self.head_dim,
-            rotray_dim=self.head_dim,
+            rotary_dim=self.head_dim,
             max_position=max_position,
             base=rope_theta,
             rope_scaling=rope_scaling,
@@ -123,7 +123,7 @@ class Qwen3DecoderLayer(nn.Module):
             rms_norm_eps=config.rms_norm_eps,
             qkv_bias=getattr(config, "attention_bias", False),
             head_dim=getattr(config, "head_dim", None),
-            rope_thera=getattr(config, "rope_theta", 1000000),
+            rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
         )
         self.mlp = Qwen3MLP(
