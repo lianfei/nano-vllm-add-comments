@@ -4,7 +4,7 @@ from transformers import AutoTokenizer
 
 
 def main():
-    path = os.path.expanduser("models/Qwen3-0.6B")
+    path = os.path.expanduser("pretrained_models/Qwen3-0.6B")
     tokenizer = AutoTokenizer.from_pretrained(path)
     llm = LLM(path, enforce_eager=True, tensor_parallel_size=1)
 
@@ -16,7 +16,7 @@ def main():
     prompts = [
         tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
-            tokenizer=False,
+            tokenize=False,
             add_generation_prompt=True,
         )
         for prompt in prompts

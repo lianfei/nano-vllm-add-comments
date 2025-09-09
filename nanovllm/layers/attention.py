@@ -15,11 +15,11 @@ def store_kvcache_kernel(
     value_stride,
     k_cache_ptr,
     v_cache_ptr,
-    slot_mapping_str,
+    slot_mapping_ptr,
     D: tl.constexpr,
 ):
     idx = tl.program_id(0)
-    slot = tl.load(slot_mapping_str + idx)
+    slot = tl.load(slot_mapping_ptr + idx)
     if slot == -1: return
     key_offsets = idx * key_stride + tl.arange(0, D)
     value_offsets = idx * value_stride + tl.arange(0, D)
@@ -69,6 +69,6 @@ class Attention(nn.Module):
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else: # decode
             o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_tables=context.block_tables,
+                                        cache_seqlens=context.context_lens, block_table=context.block_tables,
                                         softmax_scale=self.scale, causal=True)
         return o

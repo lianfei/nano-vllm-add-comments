@@ -27,7 +27,7 @@ class LinearBase(nn.Module):
             self.bias = nn.Parameter(torch.empty(output_size))
             self.bias.weight_loader = self.weight_loader
         else:
-            self.register_buffer("bias", None)
+            self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError

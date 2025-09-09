@@ -19,7 +19,7 @@ class Qwen3Attention(nn.Module):
         num_kv_heads: int,
         max_position: int = 4096 * 32,
         head_dim: int | None = None,
-        rms_norm_eps: float = 1e-6,
+        rms_norm_eps: float = 1e-06,
         qkv_bias: bool = False,
         rope_theta: float = 10000,
         rope_scaling: tuple | None = None,
@@ -60,7 +60,7 @@ class Qwen3Attention(nn.Module):
             self.num_heads,
             self.head_dim,
             self.scaling,
-            self.num_kv_heads
+            self.num_kv_heads,
         )
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
@@ -121,8 +121,8 @@ class Qwen3DecoderLayer(nn.Module):
             num_kv_heads=config.num_key_value_heads,
             max_position=config.max_position_embeddings,
             rms_norm_eps=config.rms_norm_eps,
-            qkv_bias=getattr(config, "attention_bias", False),
-            head_dim=getattr(config, "head_dim", None),
+            qkv_bias=getattr(config, 'attention_bias', False),
+            head_dim=getattr(config, 'head_dim', None),
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
         )

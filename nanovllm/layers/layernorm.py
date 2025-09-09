@@ -8,7 +8,7 @@ class RMSNorm(nn.Module):
         self,
         hidden_size: int,
         eps: float = 1e-6,
-    ):
+    ) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size))
@@ -20,7 +20,7 @@ class RMSNorm(nn.Module):
     ) -> torch.Tensor:
         orig_dtype = x.dtype
         x = x.float()
-        var = x.pow(2).mean(-1, keepdim=True)
+        var = x.pow(2).mean(dim=-1, keepdim=True)
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)
         return x
@@ -34,7 +34,7 @@ class RMSNorm(nn.Module):
         orig_dtype = x.dtype
         x = x.float().add_(residual.float())
         residual = x.to(orig_dtype)
-        var = x.pow(2).mean(-1, keepdim=True)
+        var = x.pow(2).mean(dim=-1, keepdim=True)
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)
         return x, residual
