@@ -14,6 +14,7 @@ from nanovllm.utils.loader import load_model
 
 class ModelRunner:
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
+        # 从 config 中读取相应的信息，如: kvcache_block_size, enforce_eager, tensor_parallel_size 等
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
@@ -22,21 +23,31 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
+        # nccl 是卡通信相关信息
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
-        default_dtype = torch.get_default_dtype()
+        default_dtype = torch.get_default_dtype() # float32
+        # 设置 default 信息
         torch.set_default_dtype(hf_config.torch_dtype)
         torch.set_default_device("cuda")
+        # 根据 hf_config 创建 Qwen3ForCausalLM 对象
         self.model = Qwen3ForCausalLM(hf_config)
+        # 加载模型参数到模型对象中
         load_model(self.model, config.model)
+        # 创建 Sampler 对象
         self.sampler = Sampler()
+        # 模型预热过程
         self.warmup_model()
+        # 分配 kv cache 过程
         self.allocate_kv_cache()
+        # 如果没有开启 enforce_eager， 尝试进行 cuda graph 优化
         if not self.enforce_eager:
             self.capture_cudagraph()
+        # 重置 CPU 和默认 type 信息
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
+        # 多卡情况下，相关的设置
         if self.world_size > 1:
             if rank == 0:
                 self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)

@@ -7,16 +7,24 @@ from nanovllm.engine.block_manager import BlockManager
 
 class Scheduler:
     def __init__(self, config: Config):
+        # 同一批次中，最大的 seq 数
         self.max_num_seqs = config.max_num_seqs
+        # 同一批次当中，所有的 tokens 最大个数
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        # eos 标签，停止符
         self.eos = config.eos
+        # Block 管理对象
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        # 缓存待处理的 seqs 的队列
         self.waiting: deque[Sequence] = deque()
+        # 缓存正在执行的 seqs 的队列
         self.running: deque[Sequence] = deque()
 
+    # 没有待处理的 seqs 和正在处理的 seqs, 说明所有任务全部结束了
     def is_finished(self):
         return not self.waiting and not self.running
 
+    # 新增一个新的 seq, 将其添加到 waiting 中
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 

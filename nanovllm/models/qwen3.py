@@ -174,6 +174,7 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(nn.Module):
+    # 模型加载时需要，文件中的名称、模型中的名称对应映射、替换关系，一般针对于打包时，模型进行压缩、拼接的场景
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
@@ -187,7 +188,10 @@ class Qwen3ForCausalLM(nn.Module):
         config: Qwen3Config
     ) -> None:
         super().__init__()
+        # 主要包括 2 层，1 - Qwen3Model, 2 - ParallelLMHead
+        # 根据 config 信息，创建 Qwen3Model 对象
         self.model = Qwen3Model(config)
+        # 根据 vocab_size 和 hidden_size 信息，创建 ParallelLMHead 对象
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
