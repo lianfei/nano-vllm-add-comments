@@ -28,6 +28,9 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    """
+    schedule 分为两个阶段，prefill 阶段，decode 阶段，两者独立进行，并且 prefill 优先
+    """
     def schedule(self) -> tuple[list[Sequence], bool]:
         # prefill
         scheduled_seqs = []
