@@ -127,12 +127,19 @@ Config(model='pretrained_models/Qwen3-0.6B', max_num_batched_tokens=16384, max_n
         self.scheduler.add(seq)
 
     # 真实执行过程
+    # generate
     def step(self):
         # is_prefill 代表当前是 prefill 过程，还是 decode 过程，此二者为相对独立的过程
+        # seqs 表示当前计划处理的 seqs, 处理包括两种，prefill / decode
         seqs, is_prefill = self.scheduler.schedule()
+        # 调用 model_runner 的 run 函数，将 seqs + is_prefill 作为参数传递过去，并得到返回的 token
         token_ids = self.model_runner.call("run", seqs, is_prefill)
+        # 得到新的 token 之后，进行后处理
         self.scheduler.postprocess(seqs, token_ids)
+        # 将所有达到完成状态的 seqs (seq_id, 所有 decode 出来的 tokens) 作为 outputs
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        # 如果是 prefill 过程，返回所有 seqs 生成的 tokens 数，否则返回 seqs 个数的相反数
+        # 如果是正数，说明是 prefill 过程，需要计算才能得到 tokens 数，如果是负数，说明是 decode 过程，每个 seq 一次只产生一个 token, 过也能反应生成的新的 token 数
         num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
         return outputs, num_tokens
 
@@ -141,6 +148,7 @@ Config(model='pretrained_models/Qwen3-0.6B', max_num_batched_tokens=16384, max_n
         return self.scheduler.is_finished()
 
     # 大模型生成入口
+    # interface
     def generate(
         self,
         prompts: list[str] | list[list[int]],

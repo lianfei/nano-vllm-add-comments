@@ -170,6 +170,8 @@ class ModelRunner:
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
+    # 根据 seqs 准备 decode 过程, 将 slot_mapping, context_lens, block_tables 通过 CONTEXT 传递
+    # 将 input_ids 和 position 直接返回
     def prepare_decode(self, seqs: list[Sequence]):
         input_ids = []
         positions = []
@@ -188,6 +190,8 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
+    # run
+    # 收集所有 seq 的 temperature，作为 tensor 返回
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = []
         for seq in seqs:
@@ -214,11 +218,20 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+    # llm_engine.step 处调用，此处为真正的执行大模型得到结果的过程，传入的 seqs 为计划处理的 seqs, is_prefill 表示当前是否为 prefill 过程
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        """
+        prepare 过程： 如果当前是 prefill 过程，调用 prepare_prefill 过程，否则调用 prepare_decode 过程
+        此过程，主要是将 seqs 相关的参数整理成 tensor, 并将其放到 cuda 上，同时通过 context 保存所需的参数，而无需通过传参的方式传递
+        """
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        # 采样只在主 rank 上做，不需要在其他 rank 上做
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        # 核心为根据 input_ids + position 进行 inference 过程，并计算 logits
         logits = self.run_model(input_ids, positions, is_prefill)
+        # 根据返回 logits 通过 sample 进行采样，此处也在 rank 上做
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        # 重置 context, 为下一步做准备
         reset_context()
         return token_ids
 
