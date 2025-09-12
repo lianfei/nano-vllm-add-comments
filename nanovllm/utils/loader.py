@@ -70,6 +70,7 @@ def load_model(model: nn.Module, path: str):
         with safe_open(file, "pt", "cpu") as f:
             # 遍历文件中的每一个权重
             for weight_name in f.keys():
+                print(f"{weight_name}, {f.get_tensor(weight_name).shape}")
                 # 检查是否为 packed 权重
                 for k in packed_modules_mapping:
                     if k in weight_name:
