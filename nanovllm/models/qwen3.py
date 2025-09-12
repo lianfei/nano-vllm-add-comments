@@ -189,9 +189,9 @@ class Qwen3ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         # 主要包括 2 层，1 - Qwen3Model, 2 - ParallelLMHead
-        # 根据 config 信息，创建 Qwen3Model 对象
+        # 根据 config 信息，创建 Qwen3Model 对象，核心模型推理模块
         self.model = Qwen3Model(config)
-        # 根据 vocab_size 和 hidden_size 信息，创建 ParallelLMHead 对象
+        # 根据 vocab_size 和 hidden_size 信息，创建 ParallelLMHead 对象，根据 hidden 数据，计算 logits
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
