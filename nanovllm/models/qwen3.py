@@ -195,7 +195,12 @@ class Qwen3ForCausalLM(nn.Module):
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
+        print("=" * 50)
+        print(f"Qwen3Model is: \n{self.model}\n")
+        print(f"ParallelLMHead is: \n{self.lm_head}\n")
+        print("=" * 50)
 
+    # 模型核心推理模块，主要是调用 Qwen3Model 推理
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -203,6 +208,7 @@ class Qwen3ForCausalLM(nn.Module):
     ) -> torch.Tensor:
         return self.model(input_ids, positions)
     
+    # 根据 Qwen3Model 的结果计算 logits, 将被用来 sample
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
