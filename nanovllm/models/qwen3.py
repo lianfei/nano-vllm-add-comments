@@ -11,6 +11,8 @@ from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 
 
+# Qwen3Attention
+# num_head 与 num_kv_head 的区别是： num_head 是 query 的 head 数，num_kv_head 是 key && value 的 head 数
 class Qwen3Attention(nn.Module):
     def __init__(
         self,
@@ -25,18 +27,27 @@ class Qwen3Attention(nn.Module):
         rope_scaling: tuple | None = None,
     ) -> None:
         super().__init__()
+        # tp 相关操作，均与卡通信相关
         tp_size = dist.get_world_size()
+        # 记录总的 head 数
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
+        # 计算每张卡分到的 head 数
         self.num_heads = self.total_num_heads // tp_size
         self.total_num_kv_heads =num_kv_heads
         assert self.total_num_kv_heads % tp_size == 0
+        # 计算每张卡分到的 kv_head 数
         self.num_kv_heads = self.total_num_kv_heads // tp_size
+        # 如果给了 head_dim 直接使用，没有给，通过 hidden_size 与总 head 数进行计算
         self.head_dim = head_dim or hidden_size // self.total_num_heads
+        # query 是 num_head 个 head_dim， 总的大小
         self.q_size = self.num_heads * self.head_dim
+        # key 和 value 的 size 是一致的，为 num_kv_heads 个 head_dim, 总的大小
         self.kv_size = self.num_kv_heads * self.head_dim
+        # scaling 大小为 1 / sqrt(D)
         self.scaling = self.head_dim ** -0.5
 
+        # q,k,v 的 weight 已经打包在一起，所以此处只是一次推理
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
             self.head_dim,
@@ -44,11 +55,13 @@ class Qwen3Attention(nn.Module):
             self.total_num_kv_heads,
             bias=qkv_bias,
         )
+        # 计算 output 的推理
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
         )
+        # 旋转 embedding 矩阵，position
         self.rotary_emb = get_rope(
             self.head_dim,
             rotary_dim=self.head_dim,
@@ -56,12 +69,14 @@ class Qwen3Attention(nn.Module):
             base=rope_theta,
             rope_scaling=rope_scaling,
         )
+        # 真正计算 Attention 的过程
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
             self.scaling,
             self.num_kv_heads,
         )
+        # query 和 key 需要进行 norm 之后在计算
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
 
@@ -70,17 +85,31 @@ class Qwen3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        # 一次推理，得到 qkv
         qkv = self.qkv_proj(hidden_states)
+        # 分拆 qkv => q, k, v
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        # q, k 进行 norm
         q = self.q_norm(q.view(-1, self.num_heads, self.head_dim))
         k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim))
-        v= v.view(-1, self.num_kv_heads, self.head_dim)
+        v = v.view(-1, self.num_kv_heads, self.head_dim)
+        #
         q, k = self.rotary_emb(positions, q, k)
+        # 计算真正的 attention
         o = self.attn(q, k, v)
+        # 得到的结果进行 projection, 对外输出
         output = self.o_proj(o.flatten(1, -1))
         return output
 
 
+# MLP: 多层感知机
+"""
+Qwen3MLP 包含 3 个模块，需要注意的是上采样、下采样都是 Parallel 操作
+    gate_up_proj: MergedColumnParallelLinear (Linear), 一种上采样机制
+    down_proj: RowParallelLinear, 一种下采样知己
+    act_fn: SiluAndMul, 激活函数
+[x] => <gate_up_proj> => [gate_up] => <act_fn> => [x] => <down_proj> => [x]
+"""
 class Qwen3MLP(nn.Module):
     def __init__(
         self,
@@ -102,6 +131,7 @@ class Qwen3MLP(nn.Module):
         assert hidden_act == "silu"
         self.act_fn = SiluAndMul()
 
+    # 先上采样，再激活，在下采样
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
@@ -109,12 +139,21 @@ class Qwen3MLP(nn.Module):
         return x
 
 
+# Qwen3Model 的核心网络结构， N x Qwen3DecoderLayer
+"""
+Qwen3DecoderLayer 包含 4 个模块
+    self_attn: Qwen3Attention, 核心计算 Attention 模块
+    input_layernorm: RMSNorm, 将输入的 hidden_states 进行 norm
+    post_attention_layernorm: RMSNorm, 将 attention 的输出进行 norm，之后将被送入 mlp
+    mlp: Qwen3MLP, 得到最终的结果，对外输出
+"""
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
     ) -> None:
         super().__init__()
+        # SelfAttention 对象
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -126,12 +165,15 @@ class Qwen3DecoderLayer(nn.Module):
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
         )
+        # MLP 对象
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
         )
+        # RMSNorm 对象，输入的信息在处理前需要先 Norm
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # RMSNorm 对象，attention 的结果需要 Norm 之后，再送给多层感知机（MLP）网络
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -140,16 +182,27 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # 对输入进行正则，如果 residual 为 None, 只使用 hidden_states, 否则使用 hidden_states 和 residual 进行计算
         if residual is None:
             hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        # 将 hidden_states 与 position 信息传入 self_attn 模块计算
         hidden_states = self.self_attn(positions, hidden_states)
+        # attention 的结果需要进行 norm
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        # 之后送入 mlp 得到最终返回的 hidden_states
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
 
+"""
+Qwen3Model 包含 3 个部分
+    embed_tokens: VocabParallelEmbedding, 将输入的 input tensor (int? id) 转换成 embedding
+    layers: list of Qwen3DecoderLayer, 核心 transformer 结构
+    norm: RMSNorm, 得到的结果需要进行 norm 之后输出
+[input_ids] => <embed_tokens> => [hidden_states] + [positions] => N x <layers> => [hidden_states] + [positions] => <norm> => [hidden_states]
+"""
 class Qwen3Model(nn.Module):
     def __init__(
         self,
@@ -158,6 +211,7 @@ class Qwen3Model(nn.Module):
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)])
+        # RMS: 算术均方根正则，1、计算所有元素的算术平方根 2、逐个元素 / 算术平方根
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -165,14 +219,23 @@ class Qwen3Model(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        # 首先将输入的 input tensor 转换成 embedding
         hidden_states = self.embed_tokens(input_ids)
+        # residule 初始状态为 None
         residual = None
+        # 将 position, hidden_states, residule 循环送入 layer 中计算更新 hidden_states, residual
         for layer in self.layers:
             hidden_states, residual = layer(positions, hidden_states, residual)
+        # 最终结果进行 RMSNorm 输出
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 
 
+"""
+Qwen3ForCausalLM 包含 2 个模块
+    model: Qwen3Model, 用于模型核心推理过程，得到结果用于计算 logits
+    lm_head: ParallelLMHead, 用于计算 logits, 得到的结果用于 sample
+"""
 class Qwen3ForCausalLM(nn.Module):
     # 模型加载时需要，文件中的名称、模型中的名称对应映射、替换关系，一般针对于打包时，模型进行压缩、拼接的场景
     packed_modules_mapping = {
@@ -199,6 +262,35 @@ class Qwen3ForCausalLM(nn.Module):
         print(f"Qwen3Model is: \n{self.model}\n")
         print(f"ParallelLMHead is: \n{self.lm_head}\n")
         print("=" * 50)
+        """
+Qwen3Model is: 
+Qwen3Model(
+  (embed_tokens): VocabParallelEmbedding()
+  (layers): ModuleList(
+    (0-27): 28 x Qwen3DecoderLayer(
+      (self_attn): Qwen3Attention(
+        (qkv_proj): QKVParallelLinear()
+        (o_proj): RowParallelLinear()
+        (rotary_emb): RotaryEmbedding()
+        (attn): Attention()
+        (q_norm): RMSNorm()
+        (k_norm): RMSNorm()
+      )
+      (mlp): Qwen3MLP(
+        (gate_up_proj): MergedColumnParallelLinear()
+        (down_proj): RowParallelLinear()
+        (act_fn): SiluAndMul()
+      )
+      (input_layernorm): RMSNorm()
+      (post_attention_layernorm): RMSNorm()
+    )
+  )
+  (norm): RMSNorm()
+)
+
+ParallelLMHead is: 
+ParallelLMHead()
+        """
 
     # 模型核心推理模块，主要是调用 Qwen3Model 推理
     def forward(
