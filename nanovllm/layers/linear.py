@@ -121,17 +121,21 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
 class QKVParallelLinear(ColumnParallelLinear):
     def __init__(
         self,
-        hidden_size: int,
-        head_size: int,
-        total_num_heads: int,
-        total_num_kv_heads: int | None = None,
-        bias: bool = False,
+        hidden_size: int,                       # 1024
+        head_size: int,                         # 128
+        total_num_heads: int,                   # 16
+        total_num_kv_heads: int | None = None,  # 8
+        bias: bool = False,                     # False
     ):
         tp_size = dist.get_world_size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
         self.head_size = head_size
+        # 计算每个 device 可以分到的 head 数，主要是 q 的 head
         self.num_heads = divide(total_num_heads, tp_size)
+        # 计算每个 device 可以分到的 k, v head 数
         self.num_kv_heads = divide(total_num_kv_heads, tp_size)
+        # 计算总的输出大小，在 Parallel 操作中被 devide, (16 + 2 * 8) * 128 = 32 * 128 = 4096
+        # 分到每张卡上的大小均为 q:k:v = 16:8:8
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
         super().__init__(hidden_size, output_size, bias)
 
@@ -139,16 +143,22 @@ class QKVParallelLinear(ColumnParallelLinear):
         param_data = param.data
         assert loaded_shard_id in ["q", "k", "v"]
         if loaded_shard_id == "q":
+            # 加载 q 部分weight 到当前 device, 对应一张卡的大小应该是 num_heads * head_size, offset 为 0 
             shard_size = self.num_heads * self.head_size
             shard_offset = 0
         elif loaded_shard_id == "k":
+            # 加载 k 部分 weight 到当前 device, 对应一张卡的大小应该是 num_kv_heads * head_size, offset 为 q 加载后的偏移量，num_heads * head_size
             shard_size = self.num_kv_heads * self.head_size
             shard_offset = self.num_heads * self.head_size
         else:
+            # 加载 v 部分的 weight 到当前 device, 对应一张卡的大小应该是 num_kv_heads * head_size, offset 为 q + k 加载后的偏移量，num_heads * head_size + num_kv_heads * head_size
             shard_size = self.num_kv_heads * self.head_size
             shard_offset = self.num_heads * self.head_size + self.num_kv_heads * self.head_size
+        # 从当前 param 数据块中取出对应的部分 [shard_offset:shard_offset+shard_size, :]
         param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
+        # 将加载的 weight 按照 tp_dim 拆分成 tp_size 份，取其中的第 tp_rank 份，大小应该也是 [shard_offset:shard_offset+shard_size, :]
         loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
+        # 将获取到的权重 cp 到当前对象的 weights 对应位置
         param_data.copy_(loaded_weight)
 
 

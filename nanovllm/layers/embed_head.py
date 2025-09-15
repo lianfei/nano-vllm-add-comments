@@ -8,6 +8,8 @@ from nanovllm.utils.context import get_context
 
 # VocabParallelEmbedding 主要实现 Embedding 功能
 class VocabParallelEmbedding(nn.Module):
+    # num_embeddings: 151936
+    # embedding_dim: 1024
     def __init__(
         self,
         num_embeddings: int,
@@ -68,6 +70,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         bias: bool = False,
     ):
         assert not bias
+        # num_embeddings: 151936, embedding_dim: 1024
         super().__init__(num_embeddings, embedding_dim)
 
     def forward(self, x: torch.Tensor):

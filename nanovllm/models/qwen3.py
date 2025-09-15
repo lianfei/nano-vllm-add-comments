@@ -16,49 +16,50 @@ from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 class Qwen3Attention(nn.Module):
     def __init__(
         self,
-        hidden_size: int,
-        num_heads: int,
-        num_kv_heads: int,
-        max_position: int = 4096 * 32,
-        head_dim: int | None = None,
-        rms_norm_eps: float = 1e-06,
-        qkv_bias: bool = False,
-        rope_theta: float = 10000,
-        rope_scaling: tuple | None = None,
+        hidden_size: int,                   # 1024
+        num_heads: int,                     # 16
+        num_kv_heads: int,                  # 8
+        max_position: int = 4096 * 32,      # 40960
+        head_dim: int | None = None,        # 128
+        rms_norm_eps: float = 1e-06,        # 1e-06
+        qkv_bias: bool = False,             # False
+        rope_theta: float = 10000,          # 1000000
+        rope_scaling: tuple | None = None,  # None
     ) -> None:
         super().__init__()
         # tp 相关操作，均与卡通信相关
         tp_size = dist.get_world_size()
-        # 记录总的 head 数
+        # 记录总的 head 数, 16
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
-        # 计算每张卡分到的 head 数
+        # 计算每张卡分到的 head 数, 16 / tp
         self.num_heads = self.total_num_heads // tp_size
+        # 8
         self.total_num_kv_heads = num_kv_heads
         assert self.total_num_kv_heads % tp_size == 0
-        # 计算每张卡分到的 kv_head 数
+        # 计算每张卡分到的 kv_head 数, 8 / tp
         self.num_kv_heads = self.total_num_kv_heads // tp_size
-        # 如果给了 head_dim 直接使用，没有给，通过 hidden_size 与总 head 数进行计算
+        # 如果给了 head_dim 直接使用，没有给，通过 hidden_size 与总 head 数进行计算, 128
         self.head_dim = head_dim or hidden_size // self.total_num_heads
-        # query 是 num_head 个 head_dim， 总的大小
+        # query 是 num_head 个 head_dim， 总的大小, 16 / tp * 128 = 2048 / tp
         self.q_size = self.num_heads * self.head_dim
-        # key 和 value 的 size 是一致的，为 num_kv_heads 个 head_dim, 总的大小
+        # key 和 value 的 size 是一致的，为 num_kv_heads 个 head_dim, 总的大小, 8 / tp * 128 = 1024 / tp
         self.kv_size = self.num_kv_heads * self.head_dim
-        # scaling 大小为 1 / sqrt(D)
+        # scaling 大小为 1 / sqrt(D), 0.08838834764831845
         self.scaling = self.head_dim ** -0.5
 
         # q,k,v 的 weight 已经打包在一起，所以此处只是一次推理
         self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=qkv_bias,
+            hidden_size,                # 1024
+            self.head_dim,              # 128
+            self.total_num_heads,       # 16
+            self.total_num_kv_heads,    # 8
+            bias=qkv_bias,              # False
         )
         # 计算 output 的推理
         self.o_proj = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            hidden_size,
+            self.total_num_heads * self.head_dim,   # 2048
+            hidden_size,                            # 1024
             bias=False,
         )
         # 旋转 embedding 矩阵，position
@@ -71,10 +72,10 @@ class Qwen3Attention(nn.Module):
         )
         # 真正计算 Attention 的过程
         self.attn = Attention(
-            self.num_heads,
-            self.head_dim,
+            self.num_heads,     # 16 / tp
+            self.head_dim,      # 128
             self.scaling,
-            self.num_kv_heads,
+            self.num_kv_heads,  # 8 / tp
         )
         # query 和 key 需要进行 norm 之后在计算
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
@@ -155,21 +156,21 @@ class Qwen3DecoderLayer(nn.Module):
         super().__init__()
         # SelfAttention 对象
         self.self_attn = Qwen3Attention(
-            hidden_size=config.hidden_size,
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_key_value_heads,
-            max_position=config.max_position_embeddings,
-            rms_norm_eps=config.rms_norm_eps,
-            qkv_bias=getattr(config, 'attention_bias', False),
-            head_dim=getattr(config, 'head_dim', None),
-            rope_theta=getattr(config, "rope_theta", 1000000),
-            rope_scaling=getattr(config, "rope_scaling", None),
+            hidden_size=config.hidden_size,                     # 1024
+            num_heads=config.num_attention_heads,               # 16
+            num_kv_heads=config.num_key_value_heads,            # 8
+            max_position=config.max_position_embeddings,        # 40960
+            rms_norm_eps=config.rms_norm_eps,                   # 1e-06
+            qkv_bias=getattr(config, 'attention_bias', False),  # False
+            head_dim=getattr(config, 'head_dim', None),         # 128
+            rope_theta=getattr(config, "rope_theta", 1000000),  # 1000000
+            rope_scaling=getattr(config, "rope_scaling", None), # None
         )
         # MLP 对象
         self.mlp = Qwen3MLP(
-            hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
-            hidden_act=config.hidden_act,
+            hidden_size=config.hidden_size,                     # 1024
+            intermediate_size=config.intermediate_size,         # 3072
+            hidden_act=config.hidden_act,                       # silu
         )
         # RMSNorm 对象，输入的信息在处理前需要先 Norm
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -209,7 +210,9 @@ class Qwen3Model(nn.Module):
         config: Qwen3Config,
     ) -> None:
         super().__init__()
+        # vocab_size: 151936, hidden_size: 1024
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        # num_hidden_layers: 28
         self.layers = nn.ModuleList([Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)])
         # RMS: 算术均方根正则，1、计算所有元素的算术平方根 2、逐个元素 / 算术平方根
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -255,8 +258,9 @@ class Qwen3ForCausalLM(nn.Module):
         # 根据 config 信息，创建 Qwen3Model 对象，核心模型推理模块
         self.model = Qwen3Model(config)
         # 根据 vocab_size 和 hidden_size 信息，创建 ParallelLMHead 对象，根据 hidden 数据，计算 logits
+        # vocab_size: 151936, hidden_size: 1024
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
-        if config.tie_word_embeddings:
+        if config.tie_word_embeddings: # true
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
         print("=" * 50)
         print(f"Qwen3Model is: \n{self.model}\n")
