@@ -94,7 +94,7 @@ class Qwen3Attention(nn.Module):
         q = self.q_norm(q.view(-1, self.num_heads, self.head_dim))
         k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim))
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        #
+        # 计算 q, k 的旋转 embedding
         q, k = self.rotary_emb(positions, q, k)
         # 计算真正的 attention
         o = self.attn(q, k, v)
