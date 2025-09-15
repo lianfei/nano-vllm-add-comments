@@ -34,7 +34,7 @@ class Qwen3Attention(nn.Module):
         assert self.total_num_heads % tp_size == 0
         # 计算每张卡分到的 head 数
         self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads =num_kv_heads
+        self.total_num_kv_heads = num_kv_heads
         assert self.total_num_kv_heads % tp_size == 0
         # 计算每张卡分到的 kv_head 数
         self.num_kv_heads = self.total_num_kv_heads // tp_size

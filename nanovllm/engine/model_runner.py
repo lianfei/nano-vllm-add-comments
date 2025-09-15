@@ -99,28 +99,55 @@ class ModelRunner:
         return method(*args)
 
     def warmup_model(self):
+        # 清空没用的显存
         torch.cuda.empty_cache()
+        # 重置用于跟踪给定设备的 Tensor 占用的最大GPU内存的起点
         torch.cuda.reset_peak_memory_stats()
+        # 获取当前多 batch 最多使用 token 数，和每个 seq 最多使用多少个 token，（16384，4096）
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
+        # 使用上述两个变量计算，在每个句子都跑满的情况下，最多可以跑多少个句子，并于当前系统设置的取 min
         num_seqs = min(max_num_batched_tokens // max_model_len, self.config.max_num_seqs)
+        # 构建 num_seqs 个 seqs, 每个 seq 都有 max_model_len 个 token, token 值均为 0
         seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
+        # 把已有信息当作 prefill, 执行 run 操作一次，预热
         self.run(seqs, True)
+        # 清空没用的显存
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self):
+        # 获取 config, 和 hf_config
         config = self.config
         hf_config = config.hf_config
+        # total: 当前 gpu 的总显存，free 是当前剩余的总显存, 与当前进程无关
         free, total = torch.cuda.mem_get_info()
+        # used： 当前已使用的显存
         used = total - free
+        # peak, current 与当前进程相关， peak 是当前进程从 torch 操作开始，统计的显存占用的最大值，current 是当前进程使用的显存值
+        # 使用 peak - current 可以简单计算动态运行中，大概所需要的显存值
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        # 因为 tp, 每个 GPU 只需要计算其中一部分 QKV
+        # 总的 num_key_value_heads 会被分配到 world_size 张卡上，每张卡需要的是 (num_key_value_heads // world_size)
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
+        """
+        2: 表示 k 和 v
+        num_hidden_layers: 表示 attention 的总层数，比如 Qwen3-0.6B 是 28 层
+        block_size: 是 page_attention 定义的一个 block 放多少个 token, 例如: 256
+        num_kv_heads: 单张卡上需要存放的 kv head 数量
+        head_dim: 是没个头对应的 hidden 层的维度
+        itemsize: 是类型占用的字节数，如 fp8: 1, bf16: 2
+        block_bytes: 单个 block 针对当前模型来说，会占用多少个字节
+        """
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * hf_config.head_dim * hf_config.torch_dtype.itemsize
+        # 总的显存的一定比例 - 当前已使用的显存 - (peak - current)[动态计算中，可能需要的显存消耗]
+        # 剩余的数值，能够创建多少个 block
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
+        # 实际分配 num_kvcache_blocks 个 block 的对象的显存块
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, hf_config.head_dim)
         layer_id = 0
         for module in self.model.modules():
+            # 只有 Attention 中才有 k_cache 和 v_cache, 共计 28 层
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
