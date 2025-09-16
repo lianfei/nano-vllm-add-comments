@@ -31,6 +31,7 @@ def store_kvcache_kernel(
 
 
 def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor):
+    # N 可以理解为当前 seqs 的总的 tokens 数
     N, num_heads, head_dim = key.shape
     D = num_heads * head_dim
     assert key.stride(-1) == 1 and value.stride(-1) == 1
@@ -38,6 +39,36 @@ def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor,
     assert k_cache.stride(1) == D and v_cache.stride(1) == D
     assert slot_mapping.numel() == N
     store_kvcache_kernel[(N,)](key, key.stride(0), value, value.stride(0), k_cache, v_cache, slot_mapping, D)
+
+
+def store_kvcache_simplified(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor
+):
+    """
+    参数：
+    - key:          当前步计算的 key 张量，形状为 [N, num_kv_heads, head_dim]
+    - value:        当前步计算的 value 张量，形状为 [N, num_kv_heads, head_dim]
+    - k_cache:      key 缓存，形状为 [max_blocks, num_kv_heads, head_dim]
+    - v_cache:      value 缓存，形状位 [max_blocks, num_kv_heads, head_dim]
+    - slot_mapping: 指示每个 token 应该存储在缓存中的哪个位置，形状为 [N]
+    """
+    # N 可以理解为当前 seqs 的总的 tokens 数
+    N, num_heads, head_dim = key.shape
+
+    # 展平 head 和 head_dim 维度
+    flat_key = key.view(N, -1)          # [N, num_heads * head_dim]
+    flat_value = value.view(N, -1)      # [N, num_heads * head_dim]
+
+    # 根据 slot_mapping 将数据存入缓存
+    for i in range(N):
+        slot = slot_mapping[i].item()
+        k_cache[slot] = flat_key[i]
+        v_cache[slot] = flat_value[i]
+
 
 
 class Attention(nn.Module):
@@ -53,12 +84,18 @@ class Attention(nn.Module):
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
-        self.k_cache = self.v_cache = torch.tensor([])
+        self.k_cache = self.v_cache = torch.tensor([]) # [1174, 256, 8, 128]
 
+    """
+    q: x => linear => view => rmsnorm => position_embedding, 最终维度 [-1, 16, 128]
+    k: x => linear => view => rmsnorm => position_embedding, 最终维度 [-1, 8, 128]
+    v: x => linear => view, 最终维度 [-1, 8, 128]
+    """
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
+            # 保存计算好的 k, v 值到 cache 中
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache

@@ -143,14 +143,14 @@ class ModelRunner:
         # 剩余的数值，能够创建多少个 block
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
-        # 实际分配 num_kvcache_blocks 个 block 的对象的显存块
+        # 实际分配 num_kvcache_blocks 个 block 的对象的显存块, 计算出来是 1174
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, hf_config.head_dim)
         layer_id = 0
         for module in self.model.modules():
             # 只有 Attention 中才有 k_cache 和 v_cache, 共计 28 层
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
+                module.k_cache = self.kv_cache[0, layer_id] # k_cache: [config.num_kvcache_blocks, 256, 8, 128] => [1174, 256, 8, 128]
+                module.v_cache = self.kv_cache[1, layer_id] # v_cache: [config.num_kvcache_blocks, 256, 8, 128] => [1174, 256, 8, 128]
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
