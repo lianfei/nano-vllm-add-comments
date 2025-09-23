@@ -23,14 +23,16 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        # nccl 是卡通信相关信息
+        # nccl 是卡通信相关信息，设置通讯地址，端口2333，总的卡数 world_size, 当前卡 id=rank, 所有卡（ModelRunner 对象）都会设置
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
+        # 设置当前进程 torch 使用 device id 为 rank
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype() # float32
         # 设置 default 信息
         torch.set_default_dtype(hf_config.torch_dtype)
+        # 设置之后的所有操作 torch 均从 cuda 分配
         torch.set_default_device("cuda")
-        # 根据 hf_config 创建 Qwen3ForCausalLM 对象
+        # 根据 hf_config 创建 Qwen3ForCausalLM 对象，模型在 cuda 上
         self.model = Qwen3ForCausalLM(hf_config)
         # 加载模型参数到模型对象中
         load_model(self.model, config.model)
@@ -38,64 +40,93 @@ class ModelRunner:
         self.sampler = Sampler()
         # 模型预热过程
         self.warmup_model()
-        # 分配 kv cache 过程
+        # 分配 kv cache 过程，在 cuda 上分配
         self.allocate_kv_cache()
         # 如果没有开启 enforce_eager， 尝试进行 cuda graph 优化
         if not self.enforce_eager:
             self.capture_cudagraph()
-        # 重置 CPU 和默认 type 信息
+        # 重置 CPU 和默认 type 信息，重置后续的操作在 CPU 上进行
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
-        # 多卡情况下，相关的设置
+        # 多卡情况下，相关的设置, dist.barrier() 设置进程栅栏，等待所有进程都到达此处，同时释放
         if self.world_size > 1:
             if rank == 0:
+                # 当前为主进程，需要先创建共享内存，大小为 2**20， 名称为 nanovllm, 并分配
                 self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
+                # 主线程完成分配后到达栅栏处等待其他进程到达栅栏处, 释放后完成对象创建，执行后续的操作
                 dist.barrier()
             else:
+                # 子进程进入后，首先在此等待主进程分配好共享内存，然后同时释放
                 dist.barrier()
+                # 获取主进程创建的名为 nanovllm 的共享内存，并保存下来
                 self.shm = SharedMemory(name="nanovllm")
+                # 完成共享内存获取后，进行 loop 循环，等待主进程发布执行的指令
                 self.loop()
 
     def exit(self):
         if self.world_size > 1:
+            # 退出时，关闭共享内存
             self.shm.close()
+            # 设置栅栏，等待各进程同时到达
             dist.barrier()
+            # 主进程释放共享内存的句柄
             if self.rank == 0:
                 self.shm.unlink()
+        # 释放 cuda graph 相关信息
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
+        # cuda 数据等待同步
         torch.cuda.synchronize()
+        # 与 init_process_group 对应，销毁 process group
         dist.destroy_process_group()
 
     def loop(self):
         while True:
+            # 死循环，从共享内存中读取执行的方法和对应的参数
             method_name, args = self.read_shm()
+            # 执行命令
             self.call(method_name, *args)
+            # 如果指令为 exit, 退出死循环
             if method_name == "exit":
                 break
 
     def read_shm(self):
+        # 此处涉及读取共享内存，必然是多卡执行，并且是子进程中的操作
         assert self.world_size > 1 and self.rank > 0
+        # 等待主进程然后共享数据写入到共享内存，发送 event 信号
         self.event.wait()
+        # 与写入匹配，先读取前 4 个字节，表示后续 buffer 的长度
         n = int.from_bytes(self.shm.buf[0:4], "little")
+        # 根据 buffer 的内容，反序列化出方法名称和参数
         method_name, *args = pickle.loads(self.shm.buf[4:n+4])
+        # 清除 event 信号，否则上面的 wait 操作将不会等待
         self.event.clear()
+        # 返回从共享内存中读取到的方法名称和参数
         return method_name, args
 
     def write_shm(self, method_name, *args):
+        # 只有多卡执行，并且只有主进程才有写入共享内存的权利（发布执行指令），其他卡只有读取的权利（接收执行指令）
         assert self.world_size > 1 and self.rank == 0
+        # 将方法名称+参数名称一起序列化
         data = pickle.dumps([method_name, *args])
         n = len(data)
+        # 先写入数据的长度
         self.shm.buf[0:4] = n.to_bytes(4, "little")
+        # 再写入数据的内容
         self.shm.buf[4:n+4] = data
+        # 给其他所有子进程发送 event 信号，告诉它们可以读取共享内存数据了
         for event in self.event:
             event.set()
 
+    # 主要在 llm_engine.step 函数中调用 run 函数
     def call(self, method_name, *args):
         if self.world_size > 1 and self.rank == 0:
+            # 多卡状态下，在主进程中写入指令+参数到共享内存中，通知子进程获取数据，执行指令
             self.write_shm(method_name, *args)
+        # 所有进程获取到指令+参数（主进程是传入的，子进程是从 shm 中读取到，loop 中执行 call 的，最终还是到这个地方执行）
         method = getattr(self, method_name, None)
+        # 执行 method 方法，指定参数 args
         return method(*args)
 
     def warmup_model(self):

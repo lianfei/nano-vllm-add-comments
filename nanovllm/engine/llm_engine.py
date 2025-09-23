@@ -26,17 +26,21 @@ class LLMEngine:
         # ps && events 用来做多节点、多卡的
         self.ps = []
         self.events = []
+        # 获取 multiprocess 的 spawn process
         ctx = mp.get_context("spawn")
         # 此处从 1 开始创建 ModelRunner，皆作为在子线程中的执行
         for i in range(1, config.tensor_parallel_size):
             # 获取 ctx => event, 并根据 process 用于执行 ModelRunner
+            # 创建 event 用于数据、信息同步，wait, set, clear
             event = ctx.Event()
+            # 创建进行执行 ModelRunner 对象
             process = ctx.Process(target=ModelRunner, args=(config, i, event))
+            # 创建与 ModelRunner 对象相关的进程对象
             process.start()
             # 缓存 process && event
             self.ps.append(process)
             self.events.append(event)
-        # 此处创建 id = 0 的执行过程，为主线程创建的
+        # 此处创建 id = 0 的执行过程，为主线程创建的，通过此主线程 ModelRunner 对象管理其他子进程对象
         self.model_runner = ModelRunner(config, 0, self.events)
         # 根据模型地址中 / tokenizer_config.json 创建 Tokenizer 对象
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
@@ -112,8 +116,11 @@ Config(model='pretrained_models/Qwen3-0.6B', max_num_batched_tokens=16384, max_n
         atexit.register(self.exit)
 
     def exit(self):
+        # 向所有 model_runner 所有子进程发送 exit 指令，并执行主进程 model_runner 的 exit 操作
         self.model_runner.call("exit")
+        # 删除 model_runner 对象
         del self.model_runner
+        # 等待所有 process 结束
         for p in self.ps:
             p.join()
 
