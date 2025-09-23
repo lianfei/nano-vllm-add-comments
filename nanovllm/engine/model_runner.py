@@ -184,67 +184,165 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id] # v_cache: [config.num_kvcache_blocks, 256, 8, 128] => [1174, 256, 8, 128]
                 layer_id += 1
 
+    """
+    根据 Sequence 列表中所有的 seq 创建 block_tables tensor
+    """
     def prepare_block_tables(self, seqs: list[Sequence]):
+        # 首先找到所有 Seq 中需要的 block_table 的最大长度
         max_len = max(len(seq.block_table) for seq in seqs)
+        # 将所有 seq 的 block_table 填充到 max_len, 填充的数据为 -1
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+        # 构建 block_tables tensor, 并推送到 cuda 上
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        # 返回 block tables tensor
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
+        # 用于存储当前输入 id
         input_ids = []
+        # 用于存储每个输入 id 在对应 seq 中的 id 信息
         positions = []
+        # 用于存储非 cache 的 token 的累加长度，当前 seq 的非 cache token 长度 = 后一个值 - 前一个值
         cu_seqlens_q = [0]
+        # 用于存储所有 token 的累加长度，当前 seq 的长度 = 后一个值 - 前一个值
         cu_seqlens_k = [0]
+        # 当前所有 seq 中非 cache 的 token 长度的最大值
         max_seqlen_q = 0
+        # 当前所有 seq 中的 token 长度的最大值
         max_seqlen_k = 0
+        """
+        创建 LLM_Engine 对象时，先创建 ModelRunner 对象，再创建 Scheduler 对象
+        在创建 ModelRunner 对象时，会调用 allocate_kv_cache 函数，将剩余（计算得到）的显存按照 num_layer, num_head 等信息分配成对象，此时会根据 head 情况，计算得到 num_kvcache_blocks
+        接着创建 Schedule 对象时，会根据 num_kvcache_blocks 和 kvcache_block_size 创建 blockmanager 对象，此对象作为 kv_cache 的 block 级别的 index, 例如 kvcache 中分配的为 100 个对象，block_size 为 4，共计创建 25 个 block, 如此与 100 个 kvcache 对象 1-1 对应
+        kvcache[0:4] 对应 block[0] 中的 4 个对象
+        kvcache[4:8] 对应 block[1] 中的 4 个对象
+        kvcache[8:12] 对应 block[2] 中的 4 个对象
+        ...
+        kvcache[96:100] 对应 block[24] 中的 4 个对象
+        通过 block_id 和 offset 就可以找到 kvcache 中的索引，比如 block_id = 3, offset = 2, 对应 kvcache 的 id = 3 * 4 + (2 - 1) = 13, 反过来 kvcache id 为 13，13 / 4 = 3, 余数为 13 - 3 * 4 = 1， 所以 offset = 2
+        NOTE: 这里有个问题是，多卡情况下，如果每张卡的显存大小不一致，计算出来的 num_kvcache_blocks 也不一样，如此计算的 block_manager 对象大小可能不正确，这里的 num_kvcache_blocks 只根据【主进程对应的卡】显存余额对应计算的
+        """
         slot_mapping = []
         block_tables = None
+        # 针对 seqs 中的所有 seq 进行循环
         for seq in seqs:
+            # 获取当前 seq 的长度
             seqlen = len(seq)
+            # 将 seq 中的非 cache input id 放到 input_ids 中，注意此处为一维数组，而非 B*SEQ_LEN 的二维数组
             input_ids.extend(seq[seq.num_cached_tokens:])
+            # 记录当前 seq 中非 cache 的 token 对应的 position 信息，注意从这里可以看出，此处假定从某个 block 为非 cache 开始，后面的都不会是 cache 的
             positions.extend(list(range(seq.num_cached_tokens, seqlen)))
+            # 记录当前 seq 中有多少个非 cache token
             seqlen_q = seqlen - seq.num_cached_tokens
+            # 记录当前 seq 中有多少个 token
             seqlen_k = seqlen
+            # 保存截止当前 seq 非 cache 的 token 总数
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
+            # 保存截止当前 seq 所有 token 的总数
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
+            # 记录当前所有 seq 中非 cache 的token 数的最大值
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
+            # 记录当前所有 seq 中 toekn 的最大值
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
+            # 如果当前 seq 没有分配好 block 对象，比如 warmup 阶段
             if not seq.block_table:    # warmup
                 continue
+            # 根据非 cache token 存储的 block，尝试分配 slot 对象，用于存储 kv cache
             for i in range(seq.num_cached_blocks, seq.num_blocks):
+                # 当前非 cache block 对应于 kvcache 的起始位置 id
                 start = seq.block_table[i] * self.block_size
+                # 如果当前非 seq 的最后一个 block，说明该 block 肯定是被填充满的，end 位置的 offset = block_size
                 if i != seq.num_blocks - 1:
                     end = start + self.block_size
                 else:
+                    # 如果当前是 seq 的最后一个 block, 说明该 block 有可能没有被填充满，end 位置的 offset 即为最后一个 block 对应的 token 位置，注意从 0 开始
                     end = start + seq.last_block_num_tokens
+                # 当前为 prefill 阶段，每个非 cache 的 token 均需要一个 kvcache 节点，所以将 start:end 全部放到 slot_mapping 中
                 slot_mapping.extend(list(range(start, end)))
+        # 如果存在 cache 的 token, 导致 cu_seqlens_k[-1] 与 cu_seqlens_q[-1] 不一样，重组 block_tables
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]: # prefix cache
             block_tables = self.prepare_block_tables(seqs)
+        # 将 input_ids 转换成 tensor, 并推送到 cuda 上
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        # 将 positions 转换成 tensor, 并推送到 cuda 上
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        # 将 cu_seqlens_q 转换成 tensor, 并推送到 cuda 上
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        # 将 cu_seqlens_k 转换成 tensor, 并推送到 cuda 上
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        # 将 slot_mapping 转换成 tensor, 并推送到 cuda 上
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        """
+        is_prefill: 设置为 True，表明当前为 prefill 过程
+        cu_seqlens_q: 设置为当前的 cu_seqlens_q
+        cu_seqlens_k: 设置为当前的 cu_seqlens_k
+        max_seqlen_q: 设置为当前的 max_seqlen_q
+        max_seqlen_k: 设置为当前的 max_seqlen_k
+        slot_mapping: 设置为当前的 slot_mapping
+        context_lens=None
+        block_tables: 设置为当前的 block_tables
+        """
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
     # 根据 seqs 准备 decode 过程, 将 slot_mapping, context_lens, block_tables 通过 CONTEXT 传递
     # 将 input_ids 和 position 直接返回
+    # 此时已经经过了 prefill 过程，每次只需要最后一个 token 用于计算下一个 token
     def prepare_decode(self, seqs: list[Sequence]):
+        # 用于记录输入 id
         input_ids = []
+        # 用于记录每个输入的 position 信息
         positions = []
+        # 用于存储当前 k,v cache, 保存 id 信息
         slot_mapping = []
+        # 用于存储每个 seq 的长度
         context_lens = []
+        # 针对 seqs 中的每个 seq 循环
         for seq in seqs:
+            # 首先将 seq 的最后一个 token 放到 input_ids 中，用于计算下一个 token, 注意此处不是二维数组，而是将其拼接在一起，构建一维数组
             input_ids.append(seq.last_token)
+            # 记录 seq 最后一个 token 在对应的 seq 中的位置，用于计算 position embedding
             positions.append(len(seq) - 1)
+            # 记录 seq 的长度
             context_lens.append(len(seq))
+            """
+            此处的过程大致如下：
+            1、根据输入计算得到 q,k,v, 并将 k,v 保存到 cache 中
+            2、计算 attention, 并通过 sample 获得下一个 token
+            3、将新创建的 token 追交到 seq 中，此时 num_token 已经自增
+            4、此处需要准备一个 slot 用于存储下一个 k、v, 需要取 last_block_num_tokens - 1
+            举例如下：当前 prefill 中有 10 个 token, block_size 为 4, 此时已经存储满了 0、1 两个 block, 并分配了 2 号 block
+            1、计算 q,k,v, 并将 k, v 保存到 cache 中
+            2、计算 attention 之后，通过 sample 得到第 11 个 token
+            3、将第 11 个 token 追加到 seq 中，此时 num_token = 11
+            4、block_table[-1] 存储这最后一个 block 对应的 id, 将其与 block_size 相乘得到该 block 的起始位置 id (从 0 开始)
+            5、self.num_tokens - (self.num_blocks - 1) * self.block_size = 11 - （3 - 1） * 4 = 3 = last_block_num_tokens
+            6、此时已经使用的 k,v 的 id 为 9 (第 10 个)，下一个待获取的是 id = 10 (第 11 个)，对应到最后一个 block 的 id 是 3 - 1 = 2
+            所以此处将对应于 block_table[-1] 的 block, 第 seq.last_block_num_tokens - 1 取出来放在 slot 中，用于存储下一次的 k,v
+            此处需要强调的是，先存储 k,v，在 sample 新的 token, 是的 num_token 自增，序号需要 -1
+            """
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
+        # 将 input_ids 转换成 tensor, 并推送到 cuda 上
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        # 将 positions 转换成 tensor, 并推送到 cuda 上
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        # 将 slot_mapping 转换成 tensor, 并推送到 cuda 上
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        # 将 context_lens 转换成 tensor, 并推送到 cuda 上
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        # 准备 block_table
         block_tables = self.prepare_block_tables(seqs)
+        """
+        设置 context, 总共有以下信息:
+        is_prefill: 设置为 False, 表示当前非 prefill 过程
+        cu_seqlens_q=None
+        cu_seqlens_k=None
+        max_seqlen_q=0
+        max_seqlen_k=0
+        slot_mapping: 设置为当前 slot_mapping
+        context_lens: 设置为当前 context_lens
+        block_tables: 设置为当前 block_tables
+        """
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
@@ -253,13 +351,19 @@ class ModelRunner:
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = []
         for seq in seqs:
+            # 获取每个 seq 的 temperature
             temperatures.append(seq.temperature)
+        # 构建 tensor, 并推送到 cuda 上
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        # 返回 temperatures tensor 对象
         return temperatures
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+            # 首先执行 model inference, 得到 hidden_states
+            # 然后根据 hidden_states 计算 logits
+            # 将 logits 返回
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
             bs = input_ids.size(0)
