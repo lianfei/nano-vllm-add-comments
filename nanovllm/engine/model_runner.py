@@ -44,6 +44,7 @@ class ModelRunner:
         self.allocate_kv_cache()
         # 如果没有开启 enforce_eager， 尝试进行 cuda graph 优化
         if not self.enforce_eager:
+            # 根据不同的 batch size 创建不同的 graph, 主要针对 decode 过程
             self.capture_cudagraph()
         # 重置 CPU 和默认 type 信息，重置后续的操作在 CPU 上进行
         torch.set_default_device("cpu")
@@ -360,16 +361,23 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+        # prefill 过程，或者开启 enforce_eager(不开启 CUDA Graph 模式) 或者 batch size > 512 (CUDA Graph 缓存的最大 bs 为 512)，直接执行 model => 计算 logits
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
             # 首先执行 model inference, 得到 hidden_states
             # 然后根据 hidden_states 计算 logits
             # 将 logits 返回
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
+            # 当前 decode 模式，并且存在合适的 bs
+            # 获取当前 bs 大小
             bs = input_ids.size(0)
+            # run 中执行 prepare_decode 时，已设置合适的 context
             context = get_context()
+            # 找到比 bs 大的最小的 graph
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+            # 获取缓存图计算时使用的输入显存
             graph_vars = self.graph_vars
+            # 向缓存的输入显存中填充数据，包括 input_ids, positions, slot_mapping, context_lens, block_tables 等
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
             graph_vars["slot_mapping"].fill_(-1)
@@ -377,7 +385,9 @@ class ModelRunner:
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            # 使用当前输入数据，重新执行(重演)一次 graph
             graph.replay()
+            # 结果会被放在 graph_vars["outputs"] 对应的显存上，送入计算 logits
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     # llm_engine.step 处调用，此处为真正的执行大模型得到结果的过程，传入的 seqs 为计划处理的 seqs, is_prefill 表示当前是否为 prefill 过程
@@ -399,32 +409,56 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        # 获取一些参数
         config = self.config
         hf_config = config.hf_config
+        # 根据最大执行 seq 数与 512 取最小值，作为最大 batch size
         max_bs = min(self.config.max_num_seqs, 512)
+        # 根据单个 seq 最大的 token 数计算每个 seq 最多需要多少个 block, 向上取整
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        # cuda graph 是在 decode 过程中使用，每个 batch 的输入只有 1 个（last_token），所以 input_ids 的维度为 batch_size，分配到最大，后续可以使用 [:bs] 复用
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
+        # cuda graph 是在 decode 过程中使用，每个 batch 的输入只有 1 个（last_token），对应的 position 也只有一个，所以 positions 的维度为 batch_size，分配到最大，后续可以使用 [:bs] 复用
         positions = torch.zeros(max_bs, dtype=torch.int64)
+        # cuda graph 是在 decode 过程中使用，每个 batch 的输入只有 1 个（last_token），只需要一个 kvcache 槽位，所以 slot_mapping 的维度为 batch_size，分配到最大，后续可以使用 [:bs] 复用
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        # context_lens 存储的是每个 seq 的长度，维度为 batch_size，分配到最大，后续可以使用 [:bs] 复用
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
+        # 每个 seq 最多需要 max_num_blocks 个 block, 所以维度为 max_bs x max_num_blocks，分配到最大，后续可以使用 [:bs] 复用
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
+        # 每个 seq 只会产生一个输出，维度为 hidden_size，分配到最大，后续可以使用 [:bs] 复用
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
+        # 统计所有需要计算的 batch size
+        # [1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512]
         self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # 用于保存 bs => graph 的映射关系
         self.graphs = {}
+        # 计算 graph 过程中需要的显存池，默认从计算 bs 最大的时候获取，bs < max_bs 对应所需的显存应该也较小
         self.graph_pool = None
 
+        # 针对不同的 batch size 逆序循环， 我们可以认为 bs = 512 时需要的显存最大，得到的 graph_pool 最大，对于小点的 bs 可以复用此显存
+        # [1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512]
         for bs in reversed(self.graph_bs):
+            # 创建 CUDAGraph 对象
             graph = torch.cuda.CUDAGraph()
+            # 设置针对特定 bs 大小的 context，当前为 decode 模式
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
+            # ***** 执行模型 inference, 得到结果存放到 outputs，预热一遍 *****
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])   # warmup
+            # ***** 执行模型 inference, 得到结果存放到 outputs，捕获一遍 *****
             with torch.cuda.graph(graph, self.graph_pool):
                 outputs[:bs] = self.model(input_ids[:bs], positions[:bs]) # capture
+            # 缓存 graph pool 作为后续小 bs 的显存池，无需重新分配
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
+            # 将 bs => graph 缓存到 self.graphs 中
             self.graphs[bs] = graph
+            # 数据同步等待
             torch.cuda.synchronize()
+            # 重置 context 信息
             reset_context()
 
+        # 将所有信息缓存到 graph_vars 中
         self.graph_vars = dict(
             input_ids=input_ids,
             positions=positions,
